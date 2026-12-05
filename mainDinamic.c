@@ -11,17 +11,17 @@
 #include "aiconfiguration.h"
 #include "aifescustom_quantizzation.h"
 
-long long counter_operation = 0;
 
 int main(int argc, char *argv[]) {
     aiconfiguration_t *conf = mem_calloc(1, sizeof(aiconfiguration_t));
     aimodel_t *model = mem_calloc(1, sizeof(aimodel_t));
 
-    if (argc != 2) {
-        SAFE_EXIT_FAILURE("Inserire path configurazione");
+    if (argc != 2 && argc != 3) {
+        SAFE_EXIT_FAILURE("Uso: %s <configurazione.ini> [seed]", argv[0]);
     }
 
-    unsigned int seed = 730250921; //730250921 || get_seed()
+    // Seed fisso da riga di comando (stesso set di seed per tutte le configurazioni), altrimenti casuale
+    unsigned int seed = argc == 3 ? (unsigned int) strtoul(argv[2], NULL, 10) : get_seed();
     srand(seed);
 
     LOG_INFO("Seed: %u", seed);
@@ -53,18 +53,10 @@ int main(int argc, char *argv[]) {
     }
 
     if (conf->save) {
-        load_model(conf, model);
+        save_model(conf, model);
     }
 
-    LOG_INFO("Operazioni training: %lld", counter_operation);
-
-    // run_evaluation(conf, model, "test.csv");
-
-    counter_operation = 0;
-
-    run_evaluation(conf, model, "unvisioned.csv");
-
-    LOG_INFO("Operazioni inferenza su unvisioned: %lld", counter_operation);
+    run_evaluation(conf, model);
 
     LOG_INFO("Memoria allocata: %.4f KB", mem_total() / 1024.0);
 

@@ -15,15 +15,23 @@ int argmax(aitensor_t *aitensor) {
     return ixd;
 }
 
-static bool aialgo_calc_loss_acc_model_f32(aiconfiguration_t *conf, aimodel_t *model, float *loss, float *accuracy) {
+/*
+ * Forward the first `n_samples` samples stored in conf->x / conf->y and
+ * accumulate the loss sum, the number of correct predictions and the number
+ * of evaluated samples.
+ */
+static bool aialgo_calc_loss_acc_model_f32(aiconfiguration_t *conf, aimodel_t *model, uint32_t n_samples,
+                                           double *loss_sum, uint32_t *correct, uint32_t *evaluated) {
+    float loss = 0.0f;
     const aitensor_t *input_tensor = conf->x;
     const aitensor_t *target_tensor = conf->y;
-    const uint16_t batch_size = input_tensor->shape[0];
     const uint16_t batch_slice_size = model->input_layer->result.shape[0];
-    const uint32_t num_batches = batch_size / batch_slice_size;
 
-    if (num_batches == 0) return false;
-
+    if (batch_slice_size != 1) {
+        LOG_ERROR("Valutazione supportata solo con input_shape[0] = 1");
+        return false;
+    }
+    if (n_samples == 0 || n_samples > input_tensor->shape[0]) return false;
 
     aitensor_t input_batch;
     uint16_t input_batch_shape[input_tensor->dim];
@@ -56,10 +64,9 @@ static bool aialgo_calc_loss_acc_model_f32(aiconfiguration_t *conf, aimodel_t *m
     aialgo_set_training_mode_model(model, FALSE);
     aialgo_set_batch_mode_model(model, FALSE);
 
-    float tmp_loss;
-    for (uint32_t i = 0; i < num_batches; i++) {
-        input_batch.data = input_tensor->data + i * batch_slice_size * input_multiplier;
-        target_batch.data = target_tensor->data + i * batch_slice_size * target_multiplier;
+    for (uint32_t i = 0; i < n_samples; i++) {
+        input_batch.data = (uint8_t *) input_tensor->data + i * input_multiplier;
+        target_batch.data = (uint8_t *) target_tensor->data + i * target_multiplier;
 
         aitensor_t *result_tensor = aialgo_forward_model(model, &input_batch);
 
@@ -73,41 +80,49 @@ static bool aialgo_calc_loss_acc_model_f32(aiconfiguration_t *conf, aimodel_t *m
         }
 
         if (pred_label == true_label) {
-            (*accuracy) += 1;
+            (*correct)++;
         }
 
-        model->loss->calc_loss(model->loss, &target_batch, &tmp_loss);
-        *loss += tmp_loss;
+        model->loss->calc_loss(model->loss, &target_batch, &loss);
+        *loss_sum += loss;
+        (*evaluated)++;
     }
 
     return true;
 }
 
-static void run_inference(aiconfiguration_t *conf, aimodel_t *model, FILE *f[2], uint32_t sample_number, float *acc, float *loss) {
-    uint32_t input_elements = (conf->input_shape[2] == 0 && conf->input_shape[3] == 0)
-                                  ? conf->batch_size * conf->input_shape[1]
-                                  : conf->batch_size * conf->input_shape[1] * conf->input_shape[2] * conf->input_shape
-                                    [3];
-    uint32_t output_elements = conf->batch_size * conf->layers[conf->num_layer - 1].params.dense.neurons;
+static void run_inference(aiconfiguration_t *conf, aimodel_t *model, FILE *f_x, FILE *f_y, uint32_t sample_number) {
+    const uint32_t input_per_sample = (conf->input_shape[2] == 0 && conf->input_shape[3] == 0)
+                                          ? conf->input_shape[1]
+                                          : conf->input_shape[1] * conf->input_shape[2] * conf->input_shape[3];
+    const uint32_t output_per_sample = conf->layers[conf->num_layer - 1].params.dense.neurons;
 
-    uint32_t batch_test = sample_number / conf->batch_size;
+    // Quantization params of weights/bias are recomputed once (weights do not change during the evaluation)
+    refresh_qat_params(conf, model);
 
-    *loss = *acc = 0.0f;
-    for (int batch = 0; batch < batch_test; batch++) {
-        if (!csv_read(conf->x->data, input_elements, f[0]) || !csv_read(conf->y->data, output_elements, f[1])) {
+    double loss_sum = 0.0;
+    uint32_t correct = 0, evaluated = 0;
+
+    for (uint32_t done = 0; done < sample_number;) {
+        const uint32_t n = sample_number - done < conf->batch_size ? sample_number - done : conf->batch_size;
+
+        if (!csv_read(conf->x->data, n * input_per_sample, f_x)
+            || !csv_read(conf->y->data, n * output_per_sample, f_y)) {
             SAFE_EXIT_FAILURE("Errore lettura batch da CSV");
         }
 
-        if (!aialgo_calc_loss_acc_model_f32(conf, model, loss, acc)) {
+        if (!aialgo_calc_loss_acc_model_f32(conf, model, n, &loss_sum, &correct, &evaluated)) {
             SAFE_EXIT_FAILURE("Acc loss error");
         }
+        done += n;
     }
 
-    *acc = *acc / (float) sample_number; /*TODO: Possibile errore se sample_number non è multiplo di batch_size*/
-    *loss = *loss / (float) sample_number;
+    const float loss = evaluated ? (float) (loss_sum / evaluated) : 0.0f;
+    const float acc = evaluated ? (float) correct / (float) evaluated : 0.0f;
 
-    LOG_INFO("Inference Loss: %.5f\tAccuracy: %.5f", *loss, *acc);
-    RESET_ALL_FILES(f[0], f[1]);
+    LOG_INFO("Inference Loss: %.5f\tAccuracy: %.5f", loss, acc);
+    LOG_INFO("Inference samples: %u correct: %u", evaluated, correct);
+    RESET_ALL_FILES(f_x, f_y);
 }
 
 #endif //AIFESCUSTOM_INTERNAL_H

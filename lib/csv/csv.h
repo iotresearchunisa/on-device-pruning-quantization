@@ -28,8 +28,6 @@
 
 bool open_csv(FILE **file, const char *base, const char *name, const char *mode);
 
-bool open_dataset(FILE **files, const char *base, const char *name, const char *mode);
-
 bool csv_read_one(float *out, FILE *f);
 
 bool csv_read(float arr[], uint32_t len, FILE *f);

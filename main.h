@@ -17,6 +17,4 @@
 
 unsigned int get_seed();
 
-extern long long counter_operation;
-
 #endif //MAIN_H

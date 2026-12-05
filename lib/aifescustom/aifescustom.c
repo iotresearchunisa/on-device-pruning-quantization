@@ -9,9 +9,8 @@
 #include "aifescustom.h"
 #include "csv_internal.h"
 #include "aifescustom_pruning.h"
-#include "aifescustom_internal.h"
 #include "aifescustom_quantizzation.h"
-#include "main.h"
+#include "aifescustom_internal.h"
 
 bool is_quantizate = false; //TODO: refactoring
 
@@ -319,62 +318,60 @@ void run_training(aiconfiguration_t *conf, aimodel_t *model, aiopti_t *optimizer
 
     uint32_t batch_train = conf->sample_number.train / conf->batch_size;
 
-    FILE *f_train_set[2] = {0};
-    FILE *f_validation_set[2] = {0};
 
-    if (!open_dataset(f_train_set, conf->basedir, "train.csv", "r")) {
-        SAFE_EXIT_FAILURE("Errore apertura train");
-    }
-    if (!open_dataset(f_validation_set, conf->basedir, "validation.csv", "r")) {
-        SAFE_EXIT_FAILURE("Errore apertura validation");
+    FILE *f_x_train_set, *f_y_train_set;
+    FILE *f_x_validation_set, *f_y_validation_set;
+    FILE *f_x_test_set, *f_y_test_set;
+
+    if (!open_csv(&f_x_train_set, conf->basedir, "x_train.csv", "r")
+        || !open_csv(&f_y_train_set, conf->basedir, "y_train.csv", "r")
+        || !open_csv(&f_x_validation_set, conf->basedir, "x_validation.csv", "r")
+        || !open_csv(&f_y_validation_set, conf->basedir, "y_validation.csv", "r")
+        || !open_csv(&f_x_test_set, conf->basedir, "x_test.csv", "r")
+        || !open_csv(&f_y_test_set, conf->basedir, "y_test.csv", "r")) {
+        SAFE_EXIT_FAILURE("Errore apertura file CSV");
     }
 
     for (int epoch = 0; epoch < conf->epochs; epoch++) {
-        float acc = 0, loss = 0;
-
         LOG_INFO("Epoch %d/%d", epoch + 1, conf->epochs);
         for (int batch = 0; batch < batch_train; batch++) {
-            if (!csv_read(conf->x->data, input_elements, f_train_set[0]) ||
-                !csv_read(conf->y->data, output_elements, f_train_set[1])) {
-                SAFE_EXIT_FAILURE("Errore lettura batch training");
+            if (!csv_read(conf->x->data, input_elements, f_x_train_set) ||
+                !csv_read(conf->y->data, output_elements, f_y_train_set)) {
+                SAFE_EXIT_FAILURE("Errore lettura batch da CSV");
             }
 
+            // Shift/zero-point of weights and bias for the fake-quantized forward of this batch
+            refresh_qat_params(conf, model);
             aialgo_train_model(model, conf->x, conf->y, optimizer, conf->batch_size);
         }
 
+        RESET_ALL_FILES(f_x_train_set, f_y_train_set);
 
         if (conf->pruning_aware_training && conf->pruning > 0) {
-            const uint8_t pruning_steps = 5;
-            const uint32_t pruning_step_size = conf->epochs / pruning_steps;
+            // 5 pruning events distributed uniformly over the epochs; the k-th event uses k*p/5,
+            // the last one always happens at the last epoch with ratio p
+            const uint32_t pruning_steps = 5;
+            const uint32_t step_prev = (uint32_t) epoch * pruning_steps / conf->epochs;
+            const uint32_t step = (uint32_t) (epoch + 1) * pruning_steps / conf->epochs;
 
-            if (pruning_step_size > 0 && ((epoch + 1) % pruning_step_size == 0)) {
-                const int step = (int) ((epoch + 1) / pruning_step_size);
-                const float prune_fraction = (conf->pruning * step) / (100.0f * (float) pruning_steps);
+            if (step > step_prev) {
+                const float prune_fraction = (conf->pruning * (float) step) / (100.0f * (float) pruning_steps);
 
-                LOG_INFO("Step %d prune_fraction %f", step, prune_fraction);
+                LOG_INFO("Step %u prune_fraction %f", step, prune_fraction);
                 prune_global(model, prune_fraction);
             }
         }
 
-        long long tmp = counter_operation;
-
         LOG_INFO("Inizio Valutazione con: validation.csv");
-        run_inference(conf, model, f_validation_set, conf->sample_number.validation, &acc, &loss);
-
-        if (conf->save && acc > conf->best_acc) {
-            save_model(conf, model);
-            conf->best_acc = acc;
-        }
-
-        counter_operation = tmp;
-
-        RESET_ALL_FILES(f_train_set[0], f_train_set[1], f_validation_set[0], f_validation_set[1]);
+        run_inference(conf, model, f_x_validation_set, f_y_validation_set, conf->sample_number.validation);
     }
 
-    if (conf->pruning > 0) {
+    // PTP: single global pruning after the last epoch (PAT already reached p at the last epoch)
+    if (conf->pruning > 0 && !conf->pruning_aware_training) {
         prune_global(model, conf->pruning / 100.0f);
     }
 
+    // Final quantization mapping before the test, so test and post-deployment evaluate the same final model
     if (conf->quantization != F32 && !conf->already_quantized) {
         LOG_INFO("Finalizing quantization");
         quantize(conf, model);
@@ -382,22 +379,23 @@ void run_training(aiconfiguration_t *conf, aimodel_t *model, aiopti_t *optimizer
         LOG_INFO("Quantization finalized");
     }
 
-    CLOSE_ALL_FILES(f_train_set[0], f_train_set[1], f_validation_set[0], f_validation_set[1]);
+    LOG_INFO("Inizio Valutazione con: test.csv");
+    run_inference(conf, model, f_x_test_set, f_y_test_set, conf->sample_number.test);
+
+    CLOSE_ALL_FILES(f_x_train_set, f_y_train_set, f_x_validation_set, f_y_validation_set, f_x_test_set, f_y_test_set);
 
     LOG_INFO("Fine Training");
 }
 
-void run_evaluation(aiconfiguration_t *conf, aimodel_t *model, char *dataset_name) {
-    FILE *f_set[2];
-    float acc = 0, loss = 0;
-
-    if (!open_dataset(f_set, conf->basedir, dataset_name, "r")) {
-        SAFE_EXIT_FAILURE("Errore apertura %s", dataset_name);
+void run_evaluation(aiconfiguration_t *conf, aimodel_t *model) {
+    FILE *f_x_unvisioned_set, *f_y_unvisioned_set;
+    if (!open_csv(&f_x_unvisioned_set, conf->basedir, "x_unvisioned.csv", "r")
+        || !open_csv(&f_y_unvisioned_set, conf->basedir, "y_unvisioned.csv", "r")) {
+        SAFE_EXIT_FAILURE("Errore apertura file CSV");
     }
+    LOG_INFO("Inizio Valutazione con: unvisioned.csv");
 
-    LOG_INFO("Inizio Valutazione con: %s", dataset_name);
+    run_inference(conf, model, f_x_unvisioned_set, f_y_unvisioned_set, conf->sample_number.unvisioned);
 
-    run_inference(conf, model, f_set, conf->sample_number.unvisioned, &acc, &loss);
-
-    CLOSE_ALL_FILES(f_set[0], f_set[1]);
+    CLOSE_ALL_FILES(f_x_unvisioned_set, f_y_unvisioned_set);
 }
